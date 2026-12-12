@@ -35,21 +35,26 @@ export function getSupabaseConfig(db?: StoreDatabase): {
   publishableKey: string;
   jwksUrl: string;
 } {
-  const url = (process.env.SUPABASE_URL || db?.secrets?.supabaseUrl || '').trim();
+  const url = (
+    process.env.SUPABASE_URL ||
+    db?.secrets?.supabaseUrl ||
+    'https://gbfdfvdvebkahlpjucdg.supabase.co'
+  ).trim();
   const secretKey = (process.env.SUPABASE_SECRET_KEY || db?.secrets?.supabaseSecretKey || '').trim();
   const publishableKey = (
     process.env.SUPABASE_PUBLISHABLE_KEY ||
     db?.secrets?.supabasePublishableKey ||
-    ''
+    'sb_publishable_he8IC5K3YOlWOq2Q9D5XEA_f9IpPec4'
   ).trim();
   const jwksUrl = (process.env.SUPABASE_JWKS_URL || db?.secrets?.supabaseJwksUrl || '').trim();
   return { url, secretKey, publishableKey, jwksUrl };
 }
 
 export function createAdminSupabaseClient(db?: StoreDatabase): SupabaseClient | null {
-  const { url, secretKey } = getSupabaseConfig(db);
-  if (!url || !secretKey) return null;
-  return createClient(url, secretKey, {
+  const { url, secretKey, publishableKey } = getSupabaseConfig(db);
+  const key = secretKey || publishableKey;
+  if (!url || !key) return null;
+  return createClient(url, key, {
     auth: { persistSession: false, autoRefreshToken: false },
   });
 }
@@ -345,15 +350,15 @@ export async function fetchOrderFromSupabase(
 }
 
 export async function checkSupabaseStatus(db?: StoreDatabase): Promise<SupabaseStatus> {
-  const { url, secretKey } = getSupabaseConfig(db);
-  if (!url || !secretKey) {
+  const { url, secretKey, publishableKey } = getSupabaseConfig(db);
+  if (!url || (!secretKey && !publishableKey)) {
     return {
       configured: false,
       connected: false,
       schemaReady: false,
       urlPreview: url || '',
       lastSyncedAt,
-      error: 'SUPABASE_URL or SUPABASE_SECRET_KEY not configured yet.',
+      error: 'SUPABASE_URL or SUPABASE_PUBLISHABLE_KEY / SUPABASE_SECRET_KEY not configured yet.',
     };
   }
   const client = createAdminSupabaseClient(db);
@@ -377,6 +382,7 @@ export async function checkSupabaseStatus(db?: StoreDatabase): Promise<SupabaseS
       error.code === '42P01' ||
       error.message.includes('does not exist') ||
       error.message.includes('schema cache');
+    const permissionDenied = error.code === '42501' || error.message.includes('permission denied');
     return {
       configured: true,
       connected: true,
@@ -385,7 +391,9 @@ export async function checkSupabaseStatus(db?: StoreDatabase): Promise<SupabaseS
       lastSyncedAt,
       error: schemaMissing
         ? 'Connected to Supabase, but sinchi_orders / sinchi_customers tables are not created yet. Run supabase/schema.sql in Supabase SQL Editor.'
-        : error.message,
+        : permissionDenied
+          ? 'Supabase tables exist, but SUPABASE_SECRET_KEY (service_role) or table GRANT is required for server access.'
+          : error.message,
     };
   }
   return {

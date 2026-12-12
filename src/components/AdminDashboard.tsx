@@ -1,22 +1,40 @@
 import { useEffect, useState } from 'react';
 import {
+  Database,
   Lock,
   LogOut,
+  Package,
   PauseCircle,
   PlayCircle,
   Plus,
   RefreshCw,
+  ShoppingBag,
   Trash2,
+  Users,
 } from 'lucide-react';
 import type {
+  CustomerProfile,
+  Order,
   Product,
   ProductCategory,
   ProductStatus,
 } from '../types.ts';
 import { apiRequest, formatINR } from '../lib/api.ts';
 
+interface SupabaseStatus {
+  configured: boolean;
+  connected: boolean;
+  schemaReady: boolean;
+  urlPreview: string;
+  lastSyncedAt: string | null;
+  error?: string;
+}
+
 interface AdminProductsBootstrap {
   products: Product[];
+  customers: CustomerProfile[];
+  orders: Order[];
+  supabaseStatus?: SupabaseStatus;
 }
 
 const CATEGORIES: ProductCategory[] = [
@@ -73,16 +91,18 @@ interface AdminDashboardProps {
 }
 
 export function AdminDashboard({ onStorefrontChanged }: AdminDashboardProps) {
-  const [adminToken, setAdminToken] = useState<string | null>(null);
-  const [authConfigured, setAuthConfigured] = useState<boolean>(true);
-  const [envManaged, setEnvManaged] = useState<boolean>(false);
+  const [adminToken, setAdminToken] = useState<string | null>(() =>
+    typeof window !== 'undefined' ? sessionStorage.getItem('sinchi_admin_token') : null,
+  );
+  const [activeTab, setActiveTab] = useState<'products' | 'customers' | 'orders'>('products');
   const [emailInput, setEmailInput] = useState('');
   const [passwordInput, setPasswordInput] = useState('');
-  const [confirmPasswordInput, setConfirmPasswordInput] = useState('');
   const [authError, setAuthError] = useState('');
-  const [authLoading, setAuthLoading] = useState(true);
 
   const [products, setProducts] = useState<Product[]>([]);
+  const [customers, setCustomers] = useState<CustomerProfile[]>([]);
+  const [orders, setOrders] = useState<Order[]>([]);
+  const [supabaseStatus, setSupabaseStatus] = useState<SupabaseStatus | null>(null);
   const [loadingData, setLoadingData] = useState(false);
   const [saving, setSaving] = useState(false);
   const [toast, setToast] = useState('');
@@ -96,19 +116,10 @@ export function AdminDashboard({ onStorefrontChanged }: AdminDashboardProps) {
     setTimeout(() => setToast(''), 3500);
   }
 
-  async function checkAuthStatus() {
-    setAuthLoading(true);
-    try {
-      const st = await apiRequest<{ configured: boolean; envManaged: boolean }>('/api/admin/auth/status');
-      setAuthConfigured(st.configured);
-      setEnvManaged(st.envManaged);
-    } finally {
-      setAuthLoading(false);
-    }
-  }
-
   useEffect(() => {
-    checkAuthStatus();
+    if (adminToken) {
+      fetchProducts(adminToken);
+    }
   }, []);
 
   async function fetchProducts(token: string) {
@@ -116,38 +127,18 @@ export function AdminDashboard({ onStorefrontChanged }: AdminDashboardProps) {
     try {
       const res = await apiRequest<AdminProductsBootstrap>('/api/admin/bootstrap', {}, token);
       setProducts(res.products);
+      setCustomers(res.customers || []);
+      setOrders(res.orders || []);
+      setSupabaseStatus(res.supabaseStatus || null);
     } catch (err) {
-      showToast(err instanceof Error ? err.message : 'Failed to load products');
+      const msg = err instanceof Error ? err.message : 'Failed to load admin data';
+      if (msg.toLowerCase().includes('auth')) {
+        sessionStorage.removeItem('sinchi_admin_token');
+        setAdminToken(null);
+      }
+      showToast(msg);
     } finally {
       setLoadingData(false);
-    }
-  }
-
-  async function handleSetupAdmin(e: React.FormEvent) {
-    e.preventDefault();
-    setAuthError('');
-    if (!emailInput.trim() || !emailInput.includes('@')) {
-      setAuthError('Enter a valid administrator email address.');
-      return;
-    }
-    if (passwordInput.length < 4) {
-      setAuthError('Password must be at least 4 characters.');
-      return;
-    }
-    if (passwordInput !== confirmPasswordInput) {
-      setAuthError('Passwords do not match.');
-      return;
-    }
-    try {
-      const res = await apiRequest<{ token: string }>('/api/admin/auth/setup', {
-        method: 'POST',
-        body: JSON.stringify({ email: emailInput.trim(), password: passwordInput }),
-      });
-      setAdminToken(res.token);
-      setAuthConfigured(true);
-      fetchProducts(res.token);
-    } catch (err) {
-      setAuthError(err instanceof Error ? err.message : 'Setup failed');
     }
   }
 
@@ -163,6 +154,7 @@ export function AdminDashboard({ onStorefrontChanged }: AdminDashboardProps) {
         method: 'POST',
         body: JSON.stringify({ email: emailInput.trim(), password: passwordInput }),
       });
+      sessionStorage.setItem('sinchi_admin_token', res.token);
       setAdminToken(res.token);
       setPasswordInput('');
       fetchProducts(res.token);
@@ -226,15 +218,7 @@ export function AdminDashboard({ onStorefrontChanged }: AdminDashboardProps) {
     onStorefrontChanged();
   }
 
-  // ---------------- LOGIN / FIRST-RUN SETUP VIEW ----------------
-
-  if (authLoading) {
-    return (
-      <div className="max-w-md mx-auto py-24 text-center text-sm text-neutral-500">
-        Checking security status...
-      </div>
-    );
-  }
+  // ---------------- LOGIN VIEW (PRE-CONFIGURED CREDENTIALS) ----------------
 
   if (!adminToken) {
     return (
@@ -246,94 +230,44 @@ export function AdminDashboard({ onStorefrontChanged }: AdminDashboardProps) {
               <span>Sinchi Global Enterprises · /time/admin</span>
             </div>
             <h1 className="text-2xl font-editorial font-semibold text-neutral-950">
-              {authConfigured ? 'Admin Sign In' : 'Claim Admin Access'}
+              Admin Sign In
             </h1>
             <p className="text-xs text-neutral-500">
-              {authConfigured
-                ? envManaged
-                  ? 'Enter your admin email and passcode to add and manage products.'
-                  : 'Enter your administrator email and password to add products.'
-                : 'Set your administrator email and password (min 4 characters) to open the product panel.'}
+              Enter your administrator email and password to manage products, inventory, and customer data.
             </p>
           </div>
 
-          {!authConfigured ? (
-            <form onSubmit={handleSetupAdmin} className="space-y-4">
-              <div className="space-y-1">
-                <label className="text-xs font-medium text-neutral-700">Admin Email</label>
-                <input
-                  required
-                  type="email"
-                  value={emailInput}
-                  onChange={(e) => setEmailInput(e.target.value)}
-                  placeholder="admin@sinchi.shop"
-                  className="w-full border border-neutral-200 px-3.5 py-2.5 text-sm focus:outline-none focus:border-neutral-950"
-                />
-              </div>
-              <div className="space-y-1">
-                <label className="text-xs font-medium text-neutral-700">
-                  Admin Password (min 4 chars)
-                </label>
-                <input
-                  required
-                  type="password"
-                  minLength={4}
-                  value={passwordInput}
-                  onChange={(e) => setPasswordInput(e.target.value)}
-                  placeholder="Create Password"
-                  className="w-full border border-neutral-200 px-3.5 py-2.5 text-sm focus:outline-none focus:border-neutral-950"
-                />
-              </div>
+          <form onSubmit={handleLoginAdmin} className="space-y-4">
+            <div className="space-y-1">
+              <label className="text-xs font-medium text-neutral-700">Admin Email</label>
+              <input
+                required
+                type="text"
+                value={emailInput}
+                onChange={(e) => setEmailInput(e.target.value)}
+                placeholder="shivraj@92929292@gmail.com"
+                className="w-full border border-neutral-200 px-3.5 py-2.5 text-sm focus:outline-none focus:border-neutral-950"
+              />
+            </div>
+            <div className="space-y-1">
+              <label className="text-xs font-medium text-neutral-700">Password</label>
               <input
                 required
                 type="password"
-                minLength={4}
-                value={confirmPasswordInput}
-                onChange={(e) => setConfirmPasswordInput(e.target.value)}
-                placeholder="Confirm Password"
+                value={passwordInput}
+                onChange={(e) => setPasswordInput(e.target.value)}
+                placeholder="Password"
                 className="w-full border border-neutral-200 px-3.5 py-2.5 text-sm focus:outline-none focus:border-neutral-950"
               />
-              {authError && <p className="text-xs text-red-700">{authError}</p>}
-              <button
-                type="submit"
-                className="w-full py-3 bg-neutral-950 text-white text-xs font-semibold hover:bg-neutral-800 cursor-pointer"
-              >
-                Initialize & Open Admin Panel
-              </button>
-            </form>
-          ) : (
-            <form onSubmit={handleLoginAdmin} className="space-y-4">
-              <div className="space-y-1">
-                <label className="text-xs font-medium text-neutral-700">Admin Email</label>
-                <input
-                  required
-                  type="email"
-                  value={emailInput}
-                  onChange={(e) => setEmailInput(e.target.value)}
-                  placeholder="admin@sinchi.shop"
-                  className="w-full border border-neutral-200 px-3.5 py-2.5 text-sm focus:outline-none focus:border-neutral-950"
-                />
-              </div>
-              <div className="space-y-1">
-                <label className="text-xs font-medium text-neutral-700">Password</label>
-                <input
-                  required
-                  type="password"
-                  value={passwordInput}
-                  onChange={(e) => setPasswordInput(e.target.value)}
-                  placeholder="Password"
-                  className="w-full border border-neutral-200 px-3.5 py-2.5 text-sm focus:outline-none focus:border-neutral-950"
-                />
-              </div>
-              {authError && <p className="text-xs text-red-700">{authError}</p>}
-              <button
-                type="submit"
-                className="w-full py-3 bg-neutral-950 text-white text-xs font-semibold hover:bg-neutral-800 cursor-pointer"
-              >
-                Sign In to Admin Panel
-              </button>
-            </form>
-          )}
+            </div>
+            {authError && <p className="text-xs text-red-700">{authError}</p>}
+            <button
+              type="submit"
+              className="w-full py-3 bg-neutral-950 text-white text-xs font-semibold hover:bg-neutral-800 cursor-pointer"
+            >
+              Sign In to Admin Panel
+            </button>
+          </form>
         </div>
       </section>
     );
@@ -351,7 +285,15 @@ export function AdminDashboard({ onStorefrontChanged }: AdminDashboardProps) {
           </h1>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="inline-flex items-center gap-1.5 px-3 py-2 border border-neutral-200 text-[11px] font-medium text-neutral-700 bg-neutral-50">
+            <Database className="w-3.5 h-3.5" />
+            <span>
+              {supabaseStatus?.schemaReady
+                ? 'Supabase Connected'
+                : 'Supabase Sync Pending'}
+            </span>
+          </div>
           <button
             type="button"
             onClick={() => adminToken && fetchProducts(adminToken)}
@@ -362,13 +304,62 @@ export function AdminDashboard({ onStorefrontChanged }: AdminDashboardProps) {
           </button>
           <button
             type="button"
-            onClick={() => setAdminToken(null)}
+            onClick={() => {
+              sessionStorage.removeItem('sinchi_admin_token');
+              setAdminToken(null);
+            }}
             className="inline-flex items-center gap-1.5 px-3 py-2 border border-neutral-200 text-xs font-medium text-neutral-700 hover:border-neutral-950 cursor-pointer"
           >
             <LogOut className="w-3.5 h-3.5" />
             <span>Sign Out</span>
           </button>
         </div>
+      </div>
+
+      {supabaseStatus && !supabaseStatus.schemaReady && (
+        <div className="border border-amber-300 bg-amber-50 px-4 py-3 text-xs text-amber-950">
+          <strong>Supabase Notice:</strong> {supabaseStatus.error || 'Connect SUPABASE_SECRET_KEY in Vercel Environment Variables to persist customer & product writes in Postgres.'}
+        </div>
+      )}
+
+      {/* CLEAN ADMIN SECTION TABS */}
+      <div className="flex flex-wrap gap-2 border-b border-neutral-200 pb-3">
+        <button
+          type="button"
+          onClick={() => setActiveTab('products')}
+          className={`inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold border cursor-pointer ${
+            activeTab === 'products'
+              ? 'bg-neutral-950 text-white border-neutral-950'
+              : 'bg-white text-neutral-700 border-neutral-200 hover:border-neutral-950'
+          }`}
+        >
+          <Package className="w-3.5 h-3.5" />
+          <span>Products ({products.length})</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => setActiveTab('customers')}
+          className={`inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold border cursor-pointer ${
+            activeTab === 'customers'
+              ? 'bg-neutral-950 text-white border-neutral-950'
+              : 'bg-white text-neutral-700 border-neutral-200 hover:border-neutral-950'
+          }`}
+        >
+          <Users className="w-3.5 h-3.5" />
+          <span>Users / Customers ({customers.length})</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => setActiveTab('orders')}
+          className={`inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold border cursor-pointer ${
+            activeTab === 'orders'
+              ? 'bg-neutral-950 text-white border-neutral-950'
+              : 'bg-white text-neutral-700 border-neutral-200 hover:border-neutral-950'
+          }`}
+        >
+          <ShoppingBag className="w-3.5 h-3.5" />
+          <span>Orders ({orders.length})</span>
+        </button>
       </div>
 
       {toast && (
@@ -380,6 +371,8 @@ export function AdminDashboard({ onStorefrontChanged }: AdminDashboardProps) {
         </div>
       )}
 
+      {activeTab === 'products' && (
+      <>
       {/* ADD / EDIT PRODUCT FORM */}
       <form onSubmit={handleSaveProduct} className="border border-neutral-200 bg-white p-6 space-y-5">
         <div className="flex items-center justify-between border-b border-neutral-100 pb-3">
@@ -662,6 +655,98 @@ export function AdminDashboard({ onStorefrontChanged }: AdminDashboardProps) {
           </tbody>
         </table>
       </div>
+      </>
+      )}
+
+      {activeTab === 'customers' && (
+        <div className="border border-neutral-200 bg-white overflow-x-auto">
+          <div className="px-4 py-3 border-b border-neutral-200 bg-neutral-50 flex items-center justify-between">
+            <div className="text-xs font-semibold text-neutral-950">
+              Registered & Checkout Users ({customers.length})
+            </div>
+            <div className="text-[11px] text-neutral-500">
+              Stored in Supabase (sinchi_customers)
+            </div>
+          </div>
+          <table className="w-full text-left border-collapse text-xs">
+            <thead>
+              <tr className="border-b border-neutral-200 text-neutral-600">
+                <th className="py-3 px-4 font-semibold">Name</th>
+                <th className="py-3 px-3 font-semibold">Email</th>
+                <th className="py-3 px-3 font-semibold">Phone</th>
+                <th className="py-3 px-3 font-semibold">Saved City / PIN</th>
+                <th className="py-3 px-3 font-semibold text-right">Orders</th>
+                <th className="py-3 px-4 font-semibold text-right">Total Spent</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-neutral-100 tabular-nums">
+              {customers.map((c) => {
+                const custOrders = orders.filter(
+                  (o) =>
+                    (c.email && o.customerEmail.toLowerCase() === c.email.toLowerCase()) ||
+                    (c.phone && o.customerPhone.includes(c.phone.slice(-10))),
+                );
+                const spent = custOrders.reduce((sum, o) => sum + Number(o.totalAmount || 0), 0);
+                const addr = c.addresses?.[0];
+                return (
+                  <tr key={c.id} className="hover:bg-neutral-50">
+                    <td className="py-3 px-4 font-semibold text-neutral-950">{c.name}</td>
+                    <td className="py-3 px-3 text-neutral-600">{c.email || '—'}</td>
+                    <td className="py-3 px-3 font-mono text-neutral-600">{c.phone || '—'}</td>
+                    <td className="py-3 px-3 text-neutral-600">
+                      {addr ? `${addr.city}, ${addr.pincode}` : '—'}
+                    </td>
+                    <td className="py-3 px-3 text-right font-semibold">{custOrders.length}</td>
+                    <td className="py-3 px-4 text-right font-semibold">{formatINR(spent)}</td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      )}
+
+      {activeTab === 'orders' && (
+        <div className="border border-neutral-200 bg-white overflow-x-auto">
+          <div className="px-4 py-3 border-b border-neutral-200 bg-neutral-50 flex items-center justify-between">
+            <div className="text-xs font-semibold text-neutral-950">
+              All Orders ({orders.length})
+            </div>
+            <div className="text-[11px] text-neutral-500">
+              Razorpay & ₹80 COD Orders
+            </div>
+          </div>
+          <table className="w-full text-left border-collapse text-xs">
+            <thead>
+              <tr className="border-b border-neutral-200 text-neutral-600">
+                <th className="py-3 px-4 font-semibold">Order #</th>
+                <th className="py-3 px-3 font-semibold">Customer</th>
+                <th className="py-3 px-3 font-semibold">Payment</th>
+                <th className="py-3 px-3 font-semibold text-right">Amount</th>
+                <th className="py-3 px-3 font-semibold">AWB</th>
+                <th className="py-3 px-4 font-semibold">Status</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-neutral-100 tabular-nums">
+              {orders.map((o) => (
+                <tr key={o.id} className="hover:bg-neutral-50">
+                  <td className="py-3 px-4 font-mono font-semibold text-neutral-950">{o.orderNumber}</td>
+                  <td className="py-3 px-3">
+                    <div className="font-medium text-neutral-950">{o.customerName}</div>
+                    <div className="text-[11px] text-neutral-500">{o.customerPhone}</div>
+                  </td>
+                  <td className="py-3 px-3">
+                    {o.paymentMethod === 'COD' ? 'COD (₹80 Paid)' : 'Razorpay Paid'}
+                  </td>
+                  <td className="py-3 px-3 text-right font-semibold">{formatINR(o.totalAmount)}</td>
+                  <td className="py-3 px-3 font-mono text-[11px] text-neutral-600">{o.awbNumber}</td>
+                  <td className="py-3 px-4 font-semibold text-neutral-950">{o.status}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
     </div>
   );
 }

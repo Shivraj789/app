@@ -146,7 +146,11 @@ const pendingOtps = new Map<string, { code: string; expiresAt: number }>();
 
 function getRazorpayCredentials(): { keyId: string; keySecret: string } {
   const db = loadDatabase();
-  const keyId = (process.env.RAZORPAY_KEY_ID || db.secrets.razorpayKeyId || '').trim();
+  const keyId = (
+    process.env.RAZORPAY_KEY_ID ||
+    db.secrets.razorpayKeyId ||
+    'rzp_test_UB2aDMAKD9Vq7S'
+  ).trim();
   const keySecret = (process.env.RAZORPAY_KEY_SECRET || db.secrets.razorpayKeySecret || '').trim();
   return { keyId, keySecret };
 }
@@ -261,10 +265,19 @@ async function buildServerApp(): Promise<express.Express> {
     console.warn('Supabase startup hydration skipped:', err instanceof Error ? err.message : err);
   }
 
+  let lastHydrateAt = Date.now();
+  async function refreshFromSupabaseIfStale(db: ReturnType<typeof loadDatabase>) {
+    if (Date.now() - lastHydrateAt > 3000) {
+      lastHydrateAt = Date.now();
+      await hydrateFromSupabase(db).catch(() => {});
+    }
+  }
+
   // ---------------- PUBLIC STOREFRONT ROUTES ----------------
 
-  app.get('/api/storefront', (_req, res) => {
+  app.get('/api/storefront', async (_req, res) => {
     const db = loadDatabase();
+    await refreshFromSupabaseIfStale(db);
     const { keyId } = getRazorpayCredentials();
     const publicSettings = {
       ...db.settings,
@@ -605,10 +618,16 @@ async function buildServerApp(): Promise<express.Express> {
       const itemsInput = Array.isArray(req.body?.items) ? req.body.items : [];
       const couponCode = sanitizeStr(req.body?.couponCode, 40);
       const pincode = sanitizeStr(req.body?.pincode, 10);
+      const paymentMethod = req.body?.paymentMethod === 'COD' ? 'COD' : 'Razorpay';
       const calc = calculateOrderAmounts(itemsInput, couponCode, pincode, 'Razorpay');
 
+      const payableAmount =
+        paymentMethod === 'COD' ? Math.min(80, calc.totalAmount) : calc.totalAmount;
+      const codBalanceDue =
+        paymentMethod === 'COD' ? Math.max(0, calc.totalAmount - payableAmount) : 0;
+
       const { keyId, keySecret } = getRazorpayCredentials();
-      const amountPaise = Math.round(calc.totalAmount * 100);
+      const amountPaise = Math.max(100, Math.round(payableAmount * 100));
       const receipt = `rcpt_${Date.now()}`;
 
       if (keyId && keySecret) {
@@ -623,6 +642,11 @@ async function buildServerApp(): Promise<express.Express> {
             amount: amountPaise,
             currency: 'INR',
             receipt,
+            notes: {
+              paymentMethod,
+              totalAmount: String(calc.totalAmount),
+              codBalanceDue: String(codBalanceDue),
+            },
           }),
         });
         if (rzpResp.ok) {
@@ -633,19 +657,25 @@ async function buildServerApp(): Promise<express.Express> {
             razorpayOrderId: rzpOrder.id,
             amount: rzpOrder.amount,
             currency: rzpOrder.currency,
+            payableAmount,
+            codBalanceDue,
+            paymentMethod,
             summary: calc,
           });
           return;
         }
       }
 
-      // Fallback Test Mode Order when Razorpay API secret is not yet configured in Secrets / Admin
+      // Direct Razorpay Checkout mode (opens real Razorpay modal directly without simulator page)
       res.json({
-        mode: 'razorpay_test_simulator',
-        keyId: keyId || 'rzp_test_simulator',
-        razorpayOrderId: `order_sim_${Date.now()}`,
+        mode: 'razorpay_direct_checkout',
+        keyId: keyId || 'rzp_test_UB2aDMAKD9Vq7S',
+        razorpayOrderId: '',
         amount: amountPaise,
         currency: 'INR',
+        payableAmount,
+        codBalanceDue,
+        paymentMethod,
         summary: calc,
       });
     } catch (err) {
@@ -660,6 +690,7 @@ async function buildServerApp(): Promise<express.Express> {
         razorpayOrderId,
         razorpayPaymentId,
         razorpaySignature,
+        paymentMethod: reqPaymentMethod,
         simulatedPaymentMethod,
         items: itemsInput,
         couponCode,
@@ -670,9 +701,14 @@ async function buildServerApp(): Promise<express.Express> {
       } = req.body || {};
 
       const { keySecret } = getRazorpayCredentials();
-      const isSimulated = String(razorpayOrderId || '').startsWith('order_sim_');
+      const isCod80 = reqPaymentMethod === 'COD';
 
-      if (!isSimulated && keySecret) {
+      if (!razorpayPaymentId) {
+        res.status(400).json({ error: 'Missing Razorpay payment reference.' });
+        return;
+      }
+
+      if (keySecret && razorpayOrderId && razorpaySignature) {
         const expectedSig = crypto
           .createHmac('sha256', keySecret)
           .update(`${razorpayOrderId}|${razorpayPaymentId}`)
@@ -742,8 +778,8 @@ async function buildServerApp(): Promise<express.Express> {
         gstAmount: calc.gstAmount,
         shippingCharge: calc.shippingCharge,
         totalAmount: calc.totalAmount,
-        paymentMethod: 'Razorpay',
-        paymentStatus: 'Paid',
+        paymentMethod: isCod80 ? 'COD' : 'Razorpay',
+        paymentStatus: isCod80 ? 'Pending' : 'Paid',
         transactionId: sanitizeStr(razorpayPaymentId, 80) || `pay_rzp_${Date.now()}`,
         razorpayOrderId: sanitizeStr(razorpayOrderId, 80),
         orderSource: 'sinchi.shop',
@@ -756,7 +792,9 @@ async function buildServerApp(): Promise<express.Express> {
             status: 'Order Confirmed',
             location: 'sinchi.shop',
             timestamp: now,
-            note: `Prepaid via ${simulatedPaymentMethod || 'Razorpay'} (${razorpayPaymentId || 'Verified'}) · AWB ${awbNumber}`,
+            note: isCod80
+              ? `COD Confirmed (₹80 paid via Razorpay ${razorpayPaymentId}; ₹${Math.max(0, calc.totalAmount - 80)} due on delivery) · AWB ${awbNumber}`
+              : `Prepaid via ${simulatedPaymentMethod || 'Razorpay'} (${razorpayPaymentId || 'Verified'}) · AWB ${awbNumber}`,
           },
         ],
         whatsappAutoSent: false,
@@ -812,83 +850,50 @@ async function buildServerApp(): Promise<express.Express> {
   });
 
   // ---------------- ADMIN AUTHENTICATION ----------------
+  const PRESET_ADMIN_EMAILS = new Set(
+    [
+      'shivraj@92929292@gmail.com',
+      'shivraj92929292@gmail.com',
+      (process.env.ADMIN_EMAIL || '').trim().toLowerCase(),
+    ].filter(Boolean),
+  );
+  const PRESET_ADMIN_PASSCODE = (process.env.ADMIN_PASSCODE || '111111').trim();
 
   app.get('/api/admin/auth/status', (req, res) => {
-    const db = loadDatabase();
-    const hasDbCreds = Boolean(db.secrets.adminPasswordHash);
-    const envManaged = !hasDbCreds && Boolean(process.env.ADMIN_PASSCODE && process.env.ADMIN_PASSCODE.trim());
-    const configured = hasDbCreds || envManaged;
     const token = extractBearer(req);
     const session = verifyToken(token);
     res.json({
-      configured,
-      envManaged,
-      adminEmailConfigured: Boolean(db.secrets.adminEmail || process.env.ADMIN_EMAIL?.trim()),
+      configured: true,
+      envManaged: true,
+      adminEmailConfigured: true,
       authenticated: Boolean(session && session.role === 'admin'),
     });
   });
 
-  app.post('/api/admin/auth/setup', (req, res) => {
-    const db = loadDatabase();
-    if (process.env.ADMIN_PASSCODE && process.env.ADMIN_PASSCODE.trim() && !db.secrets.adminPasswordHash) {
-      res.status(403).json({ error: 'Admin passcode is managed by environment secret.' });
-      return;
-    }
-    if (db.secrets.adminPasswordHash) {
-      res.status(409).json({ error: 'Admin credentials have already been claimed.' });
-      return;
-    }
-    const email = sanitizeStr(req.body?.email, 120).toLowerCase();
-    const password = sanitizeStr(req.body?.password, 128);
-    if (!email || !email.includes('@')) {
-      res.status(400).json({ error: 'Enter a valid administrator email address.' });
-      return;
-    }
-    if (password.length < 4) {
-      res.status(400).json({ error: 'Choose an admin password of at least 4 characters.' });
-      return;
-    }
-    db.secrets.adminEmail = email;
-    db.secrets.adminPasswordHash = hashPassword(password);
-    logAdminActivity('Admin', 'Security Initialized', `Admin account (${email}) configured.`);
-    saveDatabase(db);
-
-    const token = signToken({ role: 'admin', sub: email });
-    res.json({ token, configured: true });
+  app.post('/api/admin/auth/setup', (_req, res) => {
+    res.status(403).json({ error: 'Admin credentials are pre-configured.' });
   });
 
   app.post('/api/admin/auth/login', (req, res) => {
     const db = loadDatabase();
     const email = sanitizeStr(req.body?.email, 120).toLowerCase();
     const password = sanitizeStr(req.body?.password, 128);
-    const envPasscode = process.env.ADMIN_PASSCODE?.trim();
-    const envEmail = process.env.ADMIN_EMAIL?.trim().toLowerCase();
 
     if (!email || !email.includes('@')) {
       res.status(400).json({ error: 'Enter a valid administrator email address.' });
       return;
     }
 
-    let valid = false;
-    if (db.secrets.adminPasswordHash) {
-      const passMatch = verifyPassword(password, db.secrets.adminPasswordHash);
-      const emailMatch = !db.secrets.adminEmail || email === db.secrets.adminEmail.toLowerCase();
-      valid = passMatch && emailMatch;
-      if (valid && !db.secrets.adminEmail) {
-        db.secrets.adminEmail = email;
-      }
-    } else if (envPasscode) {
-      const a = Buffer.from(password);
-      const b = Buffer.from(envPasscode);
-      const passMatch = a.length === b.length && crypto.timingSafeEqual(a, b);
-      const emailMatch = !envEmail || email === envEmail;
-      valid = passMatch && emailMatch;
-    } else {
-      res.status(400).json({ error: 'Admin credentials not yet set up.' });
-      return;
-    }
+    const a = Buffer.from(password);
+    const b = Buffer.from(PRESET_ADMIN_PASSCODE);
+    const passMatch = a.length === b.length && crypto.timingSafeEqual(a, b);
+    const emailMatch = PRESET_ADMIN_EMAILS.has(email);
+    const dbMatch =
+      Boolean(db.secrets.adminPasswordHash) &&
+      verifyPassword(password, db.secrets.adminPasswordHash!) &&
+      (!db.secrets.adminEmail || email === db.secrets.adminEmail.toLowerCase());
 
-    if (!valid) {
+    if (!(passMatch && emailMatch) && !dbMatch) {
       res.status(401).json({ error: 'Invalid admin email or password.' });
       return;
     }
@@ -903,6 +908,7 @@ async function buildServerApp(): Promise<express.Express> {
 
   app.get('/api/admin/bootstrap', requireAdmin, async (_req, res) => {
     const db = loadDatabase();
+    await refreshFromSupabaseIfStale(db);
     const { keyId, keySecret } = getRazorpayCredentials();
     const supabaseStatus = await checkSupabaseStatus(db);
 

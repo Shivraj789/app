@@ -42,13 +42,7 @@ export function CheckoutModal({
 
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
-
-  // Razorpay Simulator step when secret isn't set in .env yet
-  const [simGatewayData, setSimGatewayData] = useState<{
-    razorpayOrderId: string;
-    amountInr: number;
-  } | null>(null);
-  const [simMethodChoice, setSimMethodChoice] = useState<'UPI' | 'Card' | 'NetBanking' | 'Wallet'>('UPI');
+  const [paymentMethod, setPaymentMethod] = useState<'Razorpay' | 'COD'>('Razorpay');
 
   const [confirmedOrder, setConfirmedOrder] = useState<Order | null>(null);
   const [whatsappLog, setWhatsappLog] = useState<WhatsAppLog | null>(null);
@@ -60,6 +54,30 @@ export function CheckoutModal({
   const shipping =
     discounted >= freeThreshold ? 0 : (settings?.flatShippingFee ?? 79);
   const total = discounted + shipping;
+  const codAdvance = Math.min(80, total);
+  const payableNow = paymentMethod === 'COD' ? codAdvance : total;
+  const codBalance = Math.max(0, total - codAdvance);
+
+  function ensureRazorpayLoaded(): Promise<boolean> {
+    if (window.Razorpay) return Promise.resolve(true);
+    return new Promise((resolve) => {
+      const existing = document.querySelector<HTMLScriptElement>(
+        'script[src*="checkout.razorpay.com"]',
+      );
+      if (existing) {
+        existing.addEventListener('load', () => resolve(Boolean(window.Razorpay)), { once: true });
+        existing.addEventListener('error', () => resolve(false), { once: true });
+        setTimeout(() => resolve(Boolean(window.Razorpay)), 2500);
+        return;
+      }
+      const script = document.createElement('script');
+      script.src = 'https://checkout.razorpay.com/v1/checkout.js';
+      script.async = true;
+      script.onload = () => resolve(Boolean(window.Razorpay));
+      script.onerror = () => resolve(false);
+      document.head.appendChild(script);
+    });
+  }
 
   async function applyCoupon() {
     setCouponMessage('');
@@ -122,13 +140,20 @@ export function CheckoutModal({
 
     setSubmitting(true);
     try {
-      // Razorpay Flow
+      const rzpReady = await ensureRazorpayLoaded();
+      if (!rzpReady || !window.Razorpay) {
+        throw new Error('Razorpay Checkout could not load. Please check your internet connection and retry.');
+      }
+
       const rzpInit = await apiRequest<{
-        mode: 'razorpay_live_sdk' | 'razorpay_test_simulator';
+        mode: 'razorpay_live_sdk' | 'razorpay_direct_checkout';
         keyId: string;
         razorpayOrderId: string;
         amount: number;
         currency: string;
+        payableAmount: number;
+        codBalanceDue: number;
+        paymentMethod: 'Razorpay' | 'COD';
         summary: { totalAmount: number };
       }>('/api/payments/razorpay/create-order', {
         method: 'POST',
@@ -136,116 +161,66 @@ export function CheckoutModal({
           items: orderPayload.items,
           couponCode: orderPayload.couponCode,
           pincode: pincode.trim(),
+          paymentMethod,
         }),
       });
 
-      if (rzpInit.mode === 'razorpay_live_sdk' && window.Razorpay) {
-        const rzp = new window.Razorpay({
-          key: rzpInit.keyId,
-          amount: rzpInit.amount,
-          currency: rzpInit.currency,
-          name: 'Sinchi Global Enterprises',
-          description: 'sinchi.shop Order Payment',
-          order_id: rzpInit.razorpayOrderId,
-          prefill: {
-            name: fullName.trim(),
-            email: email.trim(),
-            contact: phone.trim(),
-          },
-          theme: { color: '#0A0A0A' },
-          handler: async (response: {
-            razorpay_order_id: string;
-            razorpay_payment_id: string;
-            razorpay_signature: string;
-          }) => {
-            try {
-              const verified = await apiRequest<{
-                order: Order;
-                whatsappLog: WhatsAppLog;
-                merchantWhatsappLog?: WhatsAppLog;
-              }>(
-                '/api/payments/razorpay/verify',
-                {
-                  method: 'POST',
-                  body: JSON.stringify({
-                    ...orderPayload,
-                    razorpayOrderId: response.razorpay_order_id,
-                    razorpayPaymentId: response.razorpay_payment_id,
-                    razorpaySignature: response.razorpay_signature,
-                  }),
-                },
-              );
-              setConfirmedOrder(verified.order);
-              setWhatsappLog(verified.whatsappLog);
-              setMerchantWhatsappLog(verified.merchantWhatsappLog || null);
-              onOrderSuccess(verified.order);
-            } catch (verErr) {
-              setError(verErr instanceof Error ? verErr.message : 'Payment verification failed');
-            }
-          },
-        });
-        rzp.open();
-      } else {
-        // Open interactive Razorpay-compatible Test Checkout Sheet
-        setSimGatewayData({
-          razorpayOrderId: rzpInit.razorpayOrderId,
-          amountInr: rzpInit.summary.totalAmount,
-        });
+      const rzpOptions: Record<string, unknown> = {
+        key: rzpInit.keyId,
+        amount: rzpInit.amount,
+        currency: rzpInit.currency,
+        name: 'Sinchi Global Enterprises',
+        description:
+          paymentMethod === 'COD'
+            ? `₹${rzpInit.payableAmount} COD Advance Fee (₹${rzpInit.codBalanceDue} due on delivery)`
+            : 'sinchi.shop Direct Order Payment',
+        prefill: {
+          name: fullName.trim(),
+          email: email.trim(),
+          contact: phone.trim(),
+        },
+        theme: { color: '#0A0A0A' },
+        handler: async (response: {
+          razorpay_order_id?: string;
+          razorpay_payment_id: string;
+          razorpay_signature?: string;
+        }) => {
+          try {
+            const verified = await apiRequest<{
+              order: Order;
+              whatsappLog: WhatsAppLog;
+              merchantWhatsappLog?: WhatsAppLog;
+            }>(
+              '/api/payments/razorpay/verify',
+              {
+                method: 'POST',
+                body: JSON.stringify({
+                  ...orderPayload,
+                  paymentMethod,
+                  razorpayOrderId: response.razorpay_order_id || rzpInit.razorpayOrderId || '',
+                  razorpayPaymentId: response.razorpay_payment_id,
+                  razorpaySignature: response.razorpay_signature || '',
+                }),
+              },
+            );
+            setConfirmedOrder(verified.order);
+            setWhatsappLog(verified.whatsappLog);
+            setMerchantWhatsappLog(verified.merchantWhatsappLog || null);
+            onOrderSuccess(verified.order);
+          } catch (verErr) {
+            setError(verErr instanceof Error ? verErr.message : 'Payment verification failed');
+          }
+        },
+      };
+
+      if (rzpInit.razorpayOrderId) {
+        rzpOptions.order_id = rzpInit.razorpayOrderId;
       }
+
+      const rzp = new window.Razorpay(rzpOptions);
+      rzp.open();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Checkout failed');
-    } finally {
-      setSubmitting(false);
-    }
-  }
-
-  async function completeSimulatedRazorpayPayment() {
-    if (!simGatewayData) return;
-    setSubmitting(true);
-    setError('');
-    try {
-      const verified = await apiRequest<{
-        order: Order;
-        whatsappLog: WhatsAppLog;
-        merchantWhatsappLog?: WhatsAppLog;
-      }>(
-        '/api/payments/razorpay/verify',
-        {
-          method: 'POST',
-          body: JSON.stringify({
-            razorpayOrderId: simGatewayData.razorpayOrderId,
-            razorpayPaymentId: `pay_test_${Date.now()}`,
-            razorpaySignature: 'simulated_test_sig',
-            simulatedPaymentMethod: `Razorpay ${simMethodChoice}`,
-            items: items.map((i) => ({
-              productId: i.product.id,
-              quantity: i.quantity,
-              color: i.color,
-              size: i.size,
-            })),
-            couponCode: couponDiscount > 0 ? couponCode : '',
-            customerName: fullName.trim(),
-            customerEmail: email.trim(),
-            customerPhone: phone.trim(),
-            deliveryAddress: {
-              label: 'Delivery',
-              fullName: fullName.trim(),
-              phone: phone.trim(),
-              line1: line1.trim(),
-              city: city.trim(),
-              state: stateName.trim(),
-              pincode: pincode.trim(),
-            },
-          }),
-        },
-      );
-      setSimGatewayData(null);
-      setConfirmedOrder(verified.order);
-      setWhatsappLog(verified.whatsappLog);
-      setMerchantWhatsappLog(verified.merchantWhatsappLog || null);
-      onOrderSuccess(verified.order);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Payment verification failed');
     } finally {
       setSubmitting(false);
     }
@@ -389,65 +364,6 @@ export function CheckoutModal({
               </button>
             </div>
           </div>
-        ) : simGatewayData ? (
-          /* Interactive Razorpay Test Gateway Sheet */
-          <div className="p-6 sm:p-10 max-w-md mx-auto space-y-5">
-            <div className="border border-neutral-950 p-5 space-y-4">
-              <div className="flex items-center justify-between border-b border-neutral-200 pb-3">
-                <div>
-                  <div className="text-xs text-neutral-500">Razorpay Checkout · Test Mode</div>
-                  <div className="text-base font-semibold text-neutral-950">Sinchi Global Enterprises</div>
-                </div>
-                <div className="text-lg font-bold tabular-nums text-neutral-950">
-                  {formatINR(simGatewayData.amountInr)}
-                </div>
-              </div>
-
-              <div className="text-xs text-neutral-500 font-mono">
-                Order Ref: {simGatewayData.razorpayOrderId}
-              </div>
-
-              <div className="space-y-2">
-                <div className="text-xs font-medium text-neutral-700">Select Payment Instrument</div>
-                <div className="grid grid-cols-2 gap-2">
-                  {(['UPI', 'Card', 'NetBanking', 'Wallet'] as const).map((m) => (
-                    <button
-                      key={m}
-                      type="button"
-                      onClick={() => setSimMethodChoice(m)}
-                      className={`py-2.5 px-3 text-xs font-medium border cursor-pointer ${
-                        simMethodChoice === m
-                          ? 'border-neutral-950 bg-neutral-950 text-white'
-                          : 'border-neutral-200 text-neutral-700 hover:border-neutral-400'
-                      }`}
-                    >
-                      {m}
-                    </button>
-                  ))}
-                </div>
-              </div>
-
-              {error && <p className="text-xs text-red-700">{error}</p>}
-
-              <div className="flex gap-2 pt-2">
-                <button
-                  type="button"
-                  onClick={() => setSimGatewayData(null)}
-                  className="flex-1 py-2.5 border border-neutral-200 text-xs font-medium text-neutral-700 cursor-pointer"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="button"
-                  disabled={submitting}
-                  onClick={completeSimulatedRazorpayPayment}
-                  className="flex-1 py-2.5 bg-neutral-950 text-white text-xs font-semibold hover:bg-neutral-800 cursor-pointer"
-                >
-                  {submitting ? 'Verifying...' : `Authorize ${formatINR(simGatewayData.amountInr)}`}
-                </button>
-              </div>
-            </div>
-          </div>
         ) : (
           /* Standard Checkout Form */
           <form onSubmit={handlePlaceOrder} className="grid grid-cols-1 lg:grid-cols-12 gap-8 p-6 sm:p-8">
@@ -540,15 +456,40 @@ export function CheckoutModal({
 
               <div className="space-y-3 pt-2">
                 <h3 className="text-sm font-semibold text-neutral-950">3. Payment Method</h3>
-                <div className="p-4 border border-neutral-950 bg-neutral-950 text-white space-y-1">
+                <button
+                  type="button"
+                  onClick={() => setPaymentMethod('Razorpay')}
+                  className={`w-full text-left p-4 border space-y-1 cursor-pointer transition-colors ${
+                    paymentMethod === 'Razorpay'
+                      ? 'border-neutral-950 bg-neutral-950 text-white'
+                      : 'border-neutral-200 bg-white text-neutral-950 hover:border-neutral-400'
+                  }`}
+                >
                   <div className="flex items-center justify-between text-xs font-semibold">
-                    <span>Razorpay Secure Checkout</span>
+                    <span>Direct Pay via Razorpay — {formatINR(total)}</span>
                     <CreditCard className="w-4 h-4" />
                   </div>
-                  <div className="text-[11px] text-neutral-300">
-                    UPI, Credit/Debit Cards, NetBanking & Digital Wallets
+                  <div className={`text-[11px] ${paymentMethod === 'Razorpay' ? 'text-neutral-300' : 'text-neutral-500'}`}>
+                    UPI (GPay, PhonePe, Paytm), Credit/Debit Cards, NetBanking & Wallets
                   </div>
-                </div>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setPaymentMethod('COD')}
+                  className={`w-full text-left p-4 border space-y-1 cursor-pointer transition-colors ${
+                    paymentMethod === 'COD'
+                      ? 'border-neutral-950 bg-neutral-950 text-white'
+                      : 'border-neutral-200 bg-white text-neutral-950 hover:border-neutral-400'
+                  }`}
+                >
+                  <div className="flex items-center justify-between text-xs font-semibold">
+                    <span>Cash on Delivery (Pay ₹{codAdvance} online to confirm COD)</span>
+                  </div>
+                  <div className={`text-[11px] ${paymentMethod === 'COD' ? 'text-neutral-300' : 'text-neutral-500'}`}>
+                    Pay {formatINR(codAdvance)} via Razorpay now; remaining {formatINR(codBalance)} on delivery.
+                  </div>
+                </button>
               </div>
 
               {error && <p className="text-xs text-red-700 font-medium">{error}</p>}
@@ -624,8 +565,10 @@ export function CheckoutModal({
                 <Lock className="w-3.5 h-3.5" />
                 <span>
                   {submitting
-                    ? 'Processing...'
-                    : `Pay ${formatINR(total)} via Razorpay`}
+                    ? 'Opening Razorpay...'
+                    : paymentMethod === 'COD'
+                      ? `Pay ${formatINR(payableNow)} & Confirm COD`
+                      : `Pay ${formatINR(payableNow)} Directly`}
                 </span>
               </button>
 

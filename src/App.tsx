@@ -238,6 +238,11 @@ export default function App() {
         cartCount={cartCount}
         onOpenCart={() => setCartOpen(true)}
         settings={settings}
+        searchQuery={searchQuery}
+        onSearchChange={(q) => setSearchQuery(q)}
+        searchSuggestions={searchSuggestions}
+        onSelectSuggestion={(p) => setActiveProduct(p)}
+        onSearchSubmit={() => navigateTo('shop')}
       />
 
       <main className="flex-1">
