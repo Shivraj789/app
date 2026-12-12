@@ -1,0 +1,6 @@
+{
+  "name": "Sinchi Global Enterprises — sinchi.shop",
+  "description": "Official multi-category e-commerce storefront and unified retail operations dashboard for Sinchi Global Enterprises (sinchi.shop).",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
