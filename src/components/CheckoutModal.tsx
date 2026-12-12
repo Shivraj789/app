@@ -474,22 +474,7 @@ export function CheckoutModal({
                   </div>
                 </button>
 
-                <button
-                  type="button"
-                  onClick={() => setPaymentMethod('COD')}
-                  className={`w-full text-left p-4 border space-y-1 cursor-pointer transition-colors ${
-                    paymentMethod === 'COD'
-                      ? 'border-neutral-950 bg-neutral-950 text-white'
-                      : 'border-neutral-200 bg-white text-neutral-950 hover:border-neutral-400'
-                  }`}
-                >
-                  <div className="flex items-center justify-between text-xs font-semibold">
-                    <span>Cash on Delivery (Pay ₹{codAdvance} online to confirm COD)</span>
-                  </div>
-                  <div className={`text-[11px] ${paymentMethod === 'COD' ? 'text-neutral-300' : 'text-neutral-500'}`}>
-                    Pay {formatINR(codAdvance)} via Razorpay now; remaining {formatINR(codBalance)} on delivery.
-                  </div>
-                </button>
+              
               </div>
 
               {error && <p className="text-xs text-red-700 font-medium">{error}</p>}
